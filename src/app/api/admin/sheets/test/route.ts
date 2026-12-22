@@ -58,10 +58,21 @@ export async function POST(request: Request) {
     const maskedSpreadsheetId = maskSpreadsheetId(targetSpreadsheetId);
 
     // 1. Inspect Service Account Authentication Configuration
-    const { email: serviceAccountEmail, projectId, error: authConfigError } = getServiceAccountDetails();
+    const {
+      email: serviceAccountEmail,
+      projectId,
+      error: authConfigError,
+      configured,
+      formatRecognized,
+      isVercel,
+    } = getServiceAccountDetails();
 
     if (authConfigError) {
-      const authErrorMessage = `[Authentication Configuration Error] ${authConfigError}. Please verify that GOOGLE_APPLICATION_CREDENTIALS in Vercel contains valid service account JSON.`;
+      const guidance = isVercel
+        ? "On Vercel, GOOGLE_APPLICATION_CREDENTIALS must contain the complete service account JSON string. Go to Vercel Project Settings > Environment Variables, update GOOGLE_APPLICATION_CREDENTIALS with the raw JSON content (starting with '{' or base64 encoded), and redeploy."
+        : "In local development, ensure GOOGLE_APPLICATION_CREDENTIALS in .env.local points to a valid credentials file or contains the service account JSON.";
+
+      const authErrorMessage = `[Authentication Configuration Error] ${authConfigError}`;
 
       if (sourceDoc) {
         sourceDoc.status = "Error";
@@ -74,12 +85,15 @@ export async function POST(request: Request) {
         {
           success: false,
           error: authErrorMessage,
-          status: 500,
+          status: 400,
           exactReason: authConfigError,
+          formatRecognized,
+          isConfigured: configured,
+          isVercel,
           maskedSpreadsheetId,
           serviceAccountEmail: "Unauthenticated",
           projectId: "Unknown",
-          guidance: "Please verify that GOOGLE_APPLICATION_CREDENTIALS contains the valid Google Service Account JSON string in Vercel Environment Variables.",
+          guidance,
         },
         { status: 400 }
       );
@@ -119,6 +133,9 @@ export async function POST(request: Request) {
         projectId,
         maskedSpreadsheetId,
         spreadsheetId: targetSpreadsheetId,
+        formatRecognized,
+        isConfigured: configured,
+        isVercel,
       });
     } catch (testErr: any) {
       const isGoogleApiCall = Boolean(testErr.response);
@@ -129,28 +146,39 @@ export async function POST(request: Request) {
         "Failed to connect to Google Sheets";
       const googleStatusText = googleError?.status || "";
       const httpStatus =
-        testErr.response?.status ||
-        testErr.status ||
-        testErr.code ||
-        500;
+        typeof testErr.response?.status === "number"
+          ? testErr.response.status
+          : typeof testErr.status === "number"
+          ? testErr.status
+          : 500;
 
+      // Ensure that an ENOENT or local credential failure is NEVER reported as a Google HTTP 404
       const is404 = isGoogleApiCall && (httpStatus === 404 || googleStatusText === "NOT_FOUND");
       const is403 = isGoogleApiCall && (httpStatus === 403 || googleStatusText === "PERMISSION_DENIED");
+      const isLocalOrCredentialError =
+        !isGoogleApiCall ||
+        testErr.code === "ENOENT" ||
+        exactReason.includes("Credentials") ||
+        exactReason.includes("GOOGLE_APPLICATION_CREDENTIALS") ||
+        exactReason.includes("ENOENT");
 
       let guidance = "";
       let fullErrorMessage = "";
 
       if (is404) {
-        guidance = `Verify that this spreadsheet exists AND is shared with service account: "${serviceAccountEmail}" as Viewer. (Google returns 404 when access is not shared). Also ensure Google Sheets API is enabled in Google Cloud project "${projectId}".`;
-        fullErrorMessage = `[Google Sheets API 404: ${exactReason}] Spreadsheet [${maskedSpreadsheetId}] not found for service account "${serviceAccountEmail}". ${guidance}`;
+        guidance = `Verify that spreadsheet [${maskedSpreadsheetId}] exists AND is shared with service account "${serviceAccountEmail}" as Viewer. Google Sheets returns 404 when access is not shared or when the spreadsheet does not exist. Also verify Google Sheets API is enabled in Google Cloud project "${projectId}".`;
+        fullErrorMessage = `[Google Sheets API 404: Not Found] Spreadsheet [${maskedSpreadsheetId}] not found or access not granted for service account "${serviceAccountEmail}". ${guidance}`;
       } else if (is403) {
         guidance = `Please share the Google Sheet with "${serviceAccountEmail}" as Viewer.`;
-        fullErrorMessage = `[Google Sheets API 403: ${exactReason}] Access denied for service account "${serviceAccountEmail}". ${guidance}`;
+        fullErrorMessage = `[Google Sheets API 403: Permission Denied] ${exactReason}. ${guidance}`;
+      } else if (isLocalOrCredentialError) {
+        guidance = isVercel
+          ? `On Vercel, GOOGLE_APPLICATION_CREDENTIALS must contain the complete service account JSON string, not a local file path. Update GOOGLE_APPLICATION_CREDENTIALS in Vercel Project Settings > Environment Variables.`
+          : `Verify that your local credentials file exists and contains valid service account JSON.`;
+        fullErrorMessage = `[Configuration / Local Error] ${exactReason}`;
       } else {
         guidance = `Verify service account permissions and Google Cloud project configuration.`;
-        fullErrorMessage = isGoogleApiCall
-          ? `[Google Sheets API Error ${httpStatus}: ${exactReason}] Service Account: "${serviceAccountEmail}" (Project: "${projectId}").`
-          : `[Local API Error: ${exactReason}] Service Account: "${serviceAccountEmail || "None"}".`;
+        fullErrorMessage = `[Google Sheets API Error ${httpStatus}: ${exactReason}] Service Account: "${serviceAccountEmail}" (Project: "${projectId}").`;
       }
 
       if (sourceDoc) {
@@ -164,13 +192,16 @@ export async function POST(request: Request) {
         {
           success: false,
           error: fullErrorMessage,
-          status: httpStatus,
+          status: isGoogleApiCall ? httpStatus : 400,
           exactReason,
-          googleStatusText,
+          googleStatusText: isGoogleApiCall ? googleStatusText : undefined,
           maskedSpreadsheetId,
           serviceAccountEmail,
           projectId,
           guidance,
+          formatRecognized,
+          isConfigured: configured,
+          isVercel,
         },
         { status: 400 }
       );

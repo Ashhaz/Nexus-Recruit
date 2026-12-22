@@ -1,7 +1,7 @@
 import { google } from "googleapis";
 import fs from "fs";
 import path from "path";
-import { detectApplicantPath } from "@/lib/dimensions";
+import { detectApplicantPath } from "./dimensions.ts";
 
 /**
  * Extracts a Google Spreadsheet ID from various Google Sheets / Drive URLs or raw ID strings.
@@ -99,98 +99,248 @@ export interface ServiceAccountCredentials {
   [key: string]: unknown;
 }
 
+export type CredentialFormatType =
+  | "raw_json"
+  | "quoted_json"
+  | "base64"
+  | "file_path"
+  | "unrecognized"
+  | "missing";
+
+export interface ServiceAccountDetails {
+  email: string;
+  projectId: string;
+  configured: boolean;
+  formatRecognized: CredentialFormatType;
+  isVercel: boolean;
+  error?: string;
+}
+
 /**
- * Loads service account credentials from GOOGLE_APPLICATION_CREDENTIALS.
- * Supports two formats using this SAME environment variable:
- *   1. Vercel deployment: JSON string beginning with '{' -> parsed directly with JSON.parse().
- *   2. Local development: File path -> loaded from filesystem.
+ * Detects whether the code is executing within a Vercel deployment environment.
  */
-export function getServiceAccountCredentials(): ServiceAccountCredentials {
-  const rawValue = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+export function isVercelEnvironment(env: Partial<NodeJS.ProcessEnv> = process.env): boolean {
+  return env.VERCEL === "1" || Boolean(env.VERCEL_ENV);
+}
 
-  if (!rawValue) {
-    throw new Error(
-      "GOOGLE_APPLICATION_CREDENTIALS is not defined in environment variables. Please check your configuration."
-    );
-  }
+/**
+ * Safely inspects the input string to classify its format for diagnostics.
+ * Never inspects or exposes secret values.
+ */
+export function detectCredentialFormat(rawValue?: string): CredentialFormatType {
+  if (!rawValue || !rawValue.trim()) return "missing";
+  let cleaned = rawValue.replace(/^\uFEFF/, "").trim();
 
-  let cleanedValue = rawValue.replace(/^\uFEFF/, "").trim();
-
-  // Handle JSON string wrapped in outer double or single quotes
-  if (
-    (cleanedValue.startsWith('"') && cleanedValue.endsWith('"')) ||
-    (cleanedValue.startsWith("'") && cleanedValue.endsWith("'"))
-  ) {
-    try {
-      cleanedValue = JSON.parse(cleanedValue);
-    } catch {
-      cleanedValue = cleanedValue.slice(1, -1).trim();
+  let unwrapped = false;
+  let iterations = 0;
+  while (iterations < 5) {
+    iterations++;
+    if (
+      (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'"))
+    ) {
+      unwrapped = true;
+      try {
+        const parsed = JSON.parse(cleaned);
+        if (typeof parsed === "string") {
+          cleaned = parsed.trim();
+          continue;
+        }
+      } catch {
+        // ignore
+      }
+      cleaned = cleaned.slice(1, -1).trim();
+    } else {
+      break;
     }
   }
 
-  // Handle Base64-encoded JSON (commonly used in Vercel to preserve newlines)
-  if (typeof cleanedValue === "string" && !cleanedValue.startsWith("{")) {
+  if (unwrapped && cleaned.startsWith("{")) {
+    return "quoted_json";
+  }
+
+  if (cleaned.startsWith("{")) {
+    return "raw_json";
+  }
+
+  try {
+    const decoded = Buffer.from(cleaned, "base64").toString("utf-8").trim().replace(/^\uFEFF/, "");
+    if (decoded.startsWith("{") && decoded.endsWith("}")) {
+      return "base64";
+    }
+  } catch {
+    // not base64
+  }
+
+  if (cleaned.includes("/") || cleaned.includes("\\") || cleaned.endsWith(".json")) {
+    return "file_path";
+  }
+
+  return "unrecognized";
+}
+
+/**
+ * Loads service account credentials from GOOGLE_APPLICATION_CREDENTIALS.
+ * Supports:
+ *   1. Raw service-account JSON string
+ *   2. JSON string with escaped newlines (\\n -> \n)
+ *   3. JSON string wrapped in quotes (single, double, or double-stringified)
+ *   4. UTF-8 BOM prefix (\uFEFF)
+ *   5. Base64-encoded service-account JSON
+ *   6. Local filesystem path (development environment ONLY)
+ *
+ * In Vercel environments (VERCEL === "1" or VERCEL_ENV defined):
+ *   Filesystem paths are strictly forbidden. If credentials are not valid JSON or Base64,
+ *   a clear, descriptive error is raised explaining that GOOGLE_APPLICATION_CREDENTIALS
+ *   must contain the JSON content in Vercel. fs.readFileSync or fs.existsSync is NEVER
+ *   called on Vercel.
+ */
+export function getServiceAccountCredentials(
+  env: Partial<NodeJS.ProcessEnv> = process.env
+): ServiceAccountCredentials {
+  const rawValue = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  const isVercel = isVercelEnvironment(env);
+
+  if (!rawValue) {
+    const instructions = isVercel
+      ? "In Vercel Project Settings > Environment Variables, configure GOOGLE_APPLICATION_CREDENTIALS with the full service account JSON content."
+      : "Please configure GOOGLE_APPLICATION_CREDENTIALS in .env.local with your service account JSON or credentials file path.";
+    throw new Error(
+      `GOOGLE_APPLICATION_CREDENTIALS is not defined in environment variables. ${instructions}`
+    );
+  }
+
+  // 1. Strip UTF-8 BOM if present
+  let cleanedValue = rawValue.replace(/^\uFEFF/, "").trim();
+
+  // 2. Unwrap outer single or double quotes (including nested or JSON-stringified quotes)
+  let iterations = 0;
+  while (iterations < 5) {
+    iterations++;
+    if (
+      (cleanedValue.startsWith('"') && cleanedValue.endsWith('"')) ||
+      (cleanedValue.startsWith("'") && cleanedValue.endsWith("'"))
+    ) {
+      try {
+        const parsed = JSON.parse(cleanedValue);
+        if (typeof parsed === "string") {
+          cleanedValue = parsed.trim();
+          continue;
+        }
+      } catch {
+        // not valid JSON string literal, strip boundary quotes manually
+      }
+      cleanedValue = cleanedValue.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+
+  // 3. Handle Base64-encoded JSON (commonly used in CI/CD and Vercel to preserve newlines)
+  if (!cleanedValue.startsWith("{")) {
     try {
-      const decoded = Buffer.from(cleanedValue, "base64").toString("utf-8").trim();
+      const decoded = Buffer.from(cleanedValue, "base64").toString("utf-8").trim().replace(/^\uFEFF/, "");
       if (decoded.startsWith("{") && decoded.endsWith("}")) {
         cleanedValue = decoded;
       }
     } catch {
-      // not base64 encoded, continue to file path check
+      // not base64 encoded
     }
   }
 
-  // Format 1: Vercel deployment (JSON string beginning with '{')
-  if (typeof cleanedValue === "string" && cleanedValue.startsWith("{")) {
+  // 4. Format: JSON string beginning with '{' or '['
+  if (cleanedValue.startsWith("{") || cleanedValue.startsWith("[")) {
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(cleanedValue);
+      // Handle double-encoded JSON
       if (typeof parsed === "string") {
         parsed = JSON.parse(parsed);
       }
-    } catch {
+    } catch (parseErr: unknown) {
+      const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
       throw new Error(
-        "Failed to parse GOOGLE_APPLICATION_CREDENTIALS: Value begins with '{' but is not valid JSON."
+        `Failed to parse GOOGLE_APPLICATION_CREDENTIALS: Content begins with '${cleanedValue[0]}' but is not valid JSON (${msg}).`
       );
     }
 
-    if (!parsed || typeof parsed !== "object" || !parsed.client_email || !parsed.private_key) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(
+        "Invalid GOOGLE_APPLICATION_CREDENTIALS JSON: Root must be a JSON object, not an array."
+      );
+    }
+
+    const clientEmail = typeof parsed.client_email === "string" ? parsed.client_email.trim() : "";
+    let privateKey = typeof parsed.private_key === "string" ? parsed.private_key : "";
+
+    if (!clientEmail || !privateKey) {
       throw new Error(
         "Invalid GOOGLE_APPLICATION_CREDENTIALS JSON: Missing required 'client_email' or 'private_key'."
       );
     }
 
-    if (typeof parsed.private_key === "string") {
-      parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
+    // Convert literal \n to real newlines
+    if (privateKey.includes("\\n")) {
+      privateKey = privateKey.replace(/\\n/g, "\n");
     }
+
+    parsed.client_email = clientEmail;
+    parsed.private_key = privateKey;
 
     return parsed as ServiceAccountCredentials;
   }
 
-  // Format 2: Local development (filesystem path)
+  // 5. If running on Vercel and the value did not parse as JSON:
+  // Strictly disallow filesystem access. Throw immediately with actionable instructions.
+  if (isVercel) {
+    const looksLikePath = cleanedValue.includes("/") || cleanedValue.includes("\\") || cleanedValue.endsWith(".json");
+    if (looksLikePath) {
+      throw new Error(
+        `Credentials Error on Vercel: A file path ("${cleanedValue}") was provided in GOOGLE_APPLICATION_CREDENTIALS instead of the service account JSON content. Vercel serverless environments do not have local file access to repository credentials. Please open your service account JSON file, copy its entire contents, and paste it directly into GOOGLE_APPLICATION_CREDENTIALS in Vercel Project Settings > Environment Variables.`
+      );
+    }
+
+    throw new Error(
+      "Credentials Error on Vercel: GOOGLE_APPLICATION_CREDENTIALS is not valid JSON or Base64-encoded JSON. On Vercel, this variable must contain the raw service account JSON string beginning with '{' or a Base64-encoded JSON string."
+    );
+  }
+
+  // 6. Format: Local development (filesystem path) - only when NOT on Vercel
   const resolvedPath = path.isAbsolute(rawValue)
     ? rawValue
     : path.resolve(/*turbopackIgnore: true*/ process.cwd(), rawValue);
 
   if (!fs.existsSync(resolvedPath)) {
     throw new Error(
-      `Credentials Error: Service account credentials file does not exist at path "${rawValue}". On Vercel, paste the full JSON string starting with '{' into GOOGLE_APPLICATION_CREDENTIALS.`
+      `Credentials Error: Service account credentials file does not exist at path "${rawValue}" (resolved to: "${resolvedPath}"). In local development, verify the path or paste the JSON directly into GOOGLE_APPLICATION_CREDENTIALS in .env.local.`
     );
   }
 
   try {
-    const fileContent = fs.readFileSync(resolvedPath, "utf-8");
+    const fileContent = fs.readFileSync(resolvedPath, "utf-8").replace(/^\uFEFF/, "").trim();
     const parsed = JSON.parse(fileContent);
 
-    if (!parsed || typeof parsed !== "object" || !parsed.client_email || !parsed.private_key) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(
-        `Invalid credentials file at "${rawValue}": Missing 'client_email' or 'private_key'.`
+        `Invalid credentials file at "${rawValue}": Root must be a JSON object.`
       );
     }
 
-    if (typeof parsed.private_key === "string") {
-      parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
+    const clientEmail = typeof parsed.client_email === "string" ? parsed.client_email.trim() : "";
+    let privateKey = typeof parsed.private_key === "string" ? parsed.private_key : "";
+
+    if (!clientEmail || !privateKey) {
+      throw new Error(
+        `Invalid credentials file at "${rawValue}": Missing required 'client_email' or 'private_key'.`
+      );
     }
+
+    if (privateKey.includes("\\n")) {
+      privateKey = privateKey.replace(/\\n/g, "\n");
+    }
+
+    parsed.client_email = clientEmail;
+    parsed.private_key = privateKey;
 
     return parsed as ServiceAccountCredentials;
   } catch (err: unknown) {
@@ -207,9 +357,9 @@ export function getServiceAccountCredentials(): ServiceAccountCredentials {
 /**
  * Reads the client_email from the configured service account credentials.
  */
-export function getServiceAccountEmail(): string {
+export function getServiceAccountEmail(env: Partial<NodeJS.ProcessEnv> = process.env): string {
   try {
-    const credentials = getServiceAccountCredentials();
+    const credentials = getServiceAccountCredentials(env);
     return credentials.client_email || "";
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
@@ -221,9 +371,9 @@ export function getServiceAccountEmail(): string {
 /**
  * Reads the project_id from the configured service account credentials.
  */
-export function getServiceAccountProjectId(): string {
+export function getServiceAccountProjectId(env: Partial<NodeJS.ProcessEnv> = process.env): string {
   try {
-    const credentials = getServiceAccountCredentials();
+    const credentials = getServiceAccountCredentials(env);
     return credentials.project_id || "";
   } catch {
     return "";
@@ -231,24 +381,34 @@ export function getServiceAccountProjectId(): string {
 }
 
 /**
- * Returns safe credential metadata (email and projectId), or the credential error if invalid.
+ * Returns safe credential metadata (email, projectId, format diagnostics), or the credential error if invalid.
+ * NEVER returns or logs private keys or secrets.
  */
-export function getServiceAccountDetails(): {
-  email: string;
-  projectId: string;
-  error?: string;
-} {
+export function getServiceAccountDetails(
+  env: Partial<NodeJS.ProcessEnv> = process.env
+): ServiceAccountDetails {
+  const isVercel = isVercelEnvironment(env);
+  const rawValue = env.GOOGLE_APPLICATION_CREDENTIALS;
+  const formatRecognized = detectCredentialFormat(rawValue);
+  const configured = Boolean(rawValue && rawValue.trim());
+
   try {
-    const credentials = getServiceAccountCredentials();
+    const credentials = getServiceAccountCredentials(env);
     return {
       email: credentials.client_email || "",
       projectId: credentials.project_id || "",
+      configured: true,
+      formatRecognized,
+      isVercel,
     };
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
     return {
       email: "",
       projectId: "",
+      configured,
+      formatRecognized,
+      isVercel,
       error: message,
     };
   }
@@ -257,11 +417,12 @@ export function getServiceAccountDetails(): {
 /**
  * Returns an authenticated Google Sheets API client using server-side service account credentials.
  */
-export function getGoogleSheetsClient() {
-  const credentials = getServiceAccountCredentials();
+export function getGoogleSheetsClient(env: Partial<NodeJS.ProcessEnv> = process.env) {
+  const credentials = getServiceAccountCredentials(env);
 
   const auth = new google.auth.GoogleAuth({
     credentials,
+    projectId: credentials.project_id,
     scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
   });
 

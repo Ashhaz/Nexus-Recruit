@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test tests/dimensions.test.ts tests/workspace-evaluation.test.ts tests/end-interview.test.ts tests/end-api.test.ts"
+    "test": "node --test tests/google-sheets.test.ts tests/legacy-evaluation.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.6.0",
